@@ -81,12 +81,53 @@ except pl.exceptions.NoDataError:
         f.write('')
     exit(0)
 
-samples = df.select("sample").group_by("sample").len().collect()["sample"].to_list()
-df = df.collect().pivot(on="sample", values="score", index=["chr", "start", "end", "strand", "start_group", "end_group"], aggregate_function=aggregation).lazy()
-df = df.group_by(["chr", "strand", "start_group", "end_group"] + samples).agg(start=pl.col("start").first(), end=pl.col("end").first())
-df = df.with_columns(id=pl.col("chr") + pl.lit(":") + pl.col("start").cast(str) + pl.lit("-") + pl.col("end").cast(str) + pl.lit(":") + pl.col("strand"))
-df = df.sort("chr", "start", "end", "strand")
-df = df.select(["id"] + samples)
-df = df.fill_null(0)
+dfc = df.collect()
+samples = sorted(dfc["sample"].unique().to_list())
 
-df.sink_csv(f"{prefix}.{suffix}", separator="\\t", include_header=True)
+# NOTE: polars pivot() panics in some polars builds on this data
+# ("assertion left == right failed: impl error"); aggregate manually instead.
+wide = {}
+order = []
+for row in dfc.iter_rows(named=True):
+    key = (row["chr"], int(row["start"]), int(row["end"]),
+           row["strand"], int(row["start_group"]), int(row["end_group"]))
+    s = str(row["sample"])
+    val = row["score"]
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        v = 0.0
+    if key not in wide:
+        wide[key] = {}
+        order.append(key)
+    cur = wide[key].get(s)
+    if cur is None:
+        wide[key][s] = v
+    elif aggregation == "max":
+        wide[key][s] = max(cur, v)
+    else:
+        wide[key][s] = cur + v
+
+# same grouping/dedup as original: group by (chr, strand, start_group,
+# end_group) + per-sample values, keep first start/end
+seen = {}
+for key in order:
+    chrom, start, end, strand, sg, eg = key
+    vals = tuple(wide[key].get(s, 0.0) for s in samples)
+    gkey = (chrom, strand, sg, eg, vals)
+    if gkey not in seen:
+        seen[gkey] = (chrom, start, end, strand, vals)
+
+rows = sorted(seen.values(), key=lambda r: (r[0], r[1], r[2], r[3]))
+
+
+def fmt(v):
+    fv = float(v)
+    return str(int(fv)) if fv.is_integer() else str(fv)
+
+
+with open(f"{prefix}.{suffix}", "wt") as fh:
+    fh.write("\\t".join(["id"] + samples) + "\\n")
+    for chrom, start, end, strand, vals in rows:
+        cid = f"{chrom}:{start}-{end}:{strand}"
+        fh.write("\\t".join([cid] + [fmt(v) for v in vals]) + "\\n")
