@@ -120,7 +120,7 @@ workflow {
         params.plaintext_email,
         params.outdir,
         params.monochrome_logs,
-        NFCORE_CIRCRNA.out.multiqc_report
+        NFCORE_CIRCRNA.out
     )
 }
 
